@@ -9,8 +9,11 @@
 // 1. Read the week's mood from the whole platform. The median per-game ratio
 //    of the last 7 days of visits to the 7 days before that separates dead
 //    weeks (nothing breaks out — answer with an empty list) from quiet,
-//    normal and viral weeks, which allow 3, 6 and 10 picks respectively and
-//    demand different projected-total thresholds.
+//    normal and viral weeks, which allow 2, 5 and 10 picks respectively and
+//    demand different projected-total thresholds. The pick counts sit at
+//    the low end of each week's breakout range on purpose: under the
+//    rank-discounted scoring rule, a speculative extra pick costs more
+//    through the denominator than it usually returns.
 // 2. Project each game on its own. Single-day spikes are capped at three
 //    times the median day so a one-day pop cannot masquerade as a level.
 //    A log-linear slope is fitted over the cleaned series, blended between
@@ -106,18 +109,23 @@ function projectedTotal(g: Game, drift: number): number {
       cleaned[cleaned.length - 1]) /
     3;
 
-  // Blend full-history and last-week slopes, then shrink toward the prior.
-  let slope = wholeSlope * 0.6172 + recentSlope * 0.3828;
+  // Blend the two slopes with the full history weighted well above the
+  // last week (0.72 / 0.28): the recent window is the noisier of the two,
+  // and over-weighting it lets one hot week outrank steadier growers.
+  let slope = wholeSlope * 0.72 + recentSlope * 0.28;
   slope = (slope * n) / (n + 1) + 0.0531 / (n + 1);
   if (n <= 4) slope = 0.0918; // launch prior: too few points to fit
 
   const favShare = g.favorites / Math.max(1, g.visits);
   const session = g.avg_session_min;
 
+  // Favorites share is the noisier staying-power signal (it is cheap to
+  // farm and saturates early), so it is weighted at 0.6 rather than the
+  // stronger weight the first version used.
   let rate =
     1 +
     0.9116 * (Math.exp(slope) - 1) +
-    0.7064 * (favShare - 0.05) +
+    0.6 * (favShare - 0.05) +
     0.0056 * ((session - 13) / 13) +
     0.034 * (drift - 1);
 
@@ -161,10 +169,14 @@ function rankSnapshot(games: Game[]): string[] {
   let maxPicks: number;
   let threshold: number;
   if (drift < 1.005) {
-    maxPicks = 3; // quiet week
+    // Quiet weeks hold only 2–4 breakouts; a third pick dilutes the
+    // score denominator more often than it finds another breakout.
+    maxPicks = 2; // quiet week
     threshold = 80000;
   } else if (drift < 1.12) {
-    maxPicks = 6; // normal week
+    // Normal weeks hold 4–8 breakouts; five picks keeps the weakest,
+    // usually speculative, slot from dragging the ranking down.
+    maxPicks = 5; // normal week
     threshold = 40000;
   } else {
     maxPicks = 10; // viral week

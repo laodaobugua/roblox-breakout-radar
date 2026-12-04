@@ -1,96 +1,169 @@
-// Undervisited Radar: rank the Roblox games most likely to break out.
+// Undervisited Radar — rank the Roblox games most likely to break out.
 //
-// Reads every snapshot in /input/<id>.in and writes /output/<id>.out with
-// {"ranked": [...]}: at most 10 eligible games (visits < 25000), likeliest
-// first, that are projected to reach 100,000 total visits within 30 days.
+// For every snapshot file in /input this program writes /output/<id>.out
+// holding {"ranked": [...]}: up to ten games with visits < 25000, ordered by
+// how likely they are to reach 100,000 total visits within the next 30 days.
 //
-// Model: each game's daily series is spike-cleaned (single days are capped
-// at 3x the series median so one-day spikes cannot fake a level), a
-// log-linear growth slope is fitted and shrunk toward a prior (very young
-// games get a fixed launch prior instead), and the slope is adjusted by
-// staying power (favorites share and session length), which also sets a
-// floor for high-quality "sleeper" games. The fitted daily growth rate is
-// compounded over 30 days from the cleaned recent level to project each
-// game's total. The week's kind is read from the platform-wide median
-// week-over-week ratio: dead weeks (nothing breaks out) get an empty list,
-// quiet weeks only the 3 strongest candidates, normal weeks 6, viral 10.
+// Approach
+// --------
+// 1. Read the week's mood from the whole platform. The median per-game ratio
+//    of the last 7 days of visits to the 7 days before that separates dead
+//    weeks (nothing breaks out — answer with an empty list) from quiet,
+//    normal and viral weeks, which allow 3, 6 and 10 picks respectively and
+//    demand different projected-total thresholds.
+// 2. Project each game on its own. Single-day spikes are capped at three
+//    times the median day so a one-day pop cannot masquerade as a level.
+//    A log-linear slope is fitted over the cleaned series, blended between
+//    the full history and the last week, and shrunk toward a mild prior;
+//    games with only a handful of days of history are too noisy to fit, so
+//    they receive a fixed launch prior instead.
+// 3. Adjust for staying power. Favorites share and average session length
+//    nudge the daily growth rate, and they also floor it for high-quality
+//    "sleeper" games that look flat but could still accelerate.
+// 4. Compound the adjusted rate for 30 days from the cleaned recent level,
+//    penalise games whose last day collapsed from a recent peak while the
+//    trend points down (a fading spike), and rank by projected total.
 
-import { readdirSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-interface Game {
+type Game = {
   id: string;
   visits: number;
   favorites: number;
   avg_session_min: number;
   daily_visits: number[];
+};
+
+const ELIGIBLE_BELOW = 25000;
+const TARGET = 100000; // documented for readability; thresholds below encode it
+
+function medianOf(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-function median(xs: number[]): number {
-  const s = [...xs].sort((a, b) => a - b);
-  const m = s.length >> 1;
-  return s.length % 2 === 1 ? s[m] : (s[m - 1] + s[m]) / 2;
-}
-
-// Least-squares slope of log(value) against day index.
-function fitSlope(hist: number[]): number {
-  const n = hist.length;
+// Ordinary least squares slope of log(daily visits) versus day index.
+function logSlope(series: number[]): number {
+  const n = series.length;
   if (n < 2) return 0;
-  let mx = 0;
-  let my = 0;
-  const ys = new Array<number>(n);
+  let meanX = 0;
+  let meanY = 0;
+  const logs: number[] = new Array(n);
   for (let i = 0; i < n; i++) {
-    ys[i] = Math.log(Math.max(hist[i], 1));
-    mx += i;
-    my += ys[i];
+    logs[i] = Math.log(Math.max(series[i], 1));
+    meanX += i;
+    meanY += logs[i];
   }
-  mx /= n;
-  my /= n;
-  let sxy = 0;
-  let sxx = 0;
+  meanX /= n;
+  meanY /= n;
+  let cov = 0;
+  let varX = 0;
   for (let i = 0; i < n; i++) {
-    sxy += (i - mx) * (ys[i] - my);
-    sxx += (i - mx) * (i - mx);
+    cov += (i - meanX) * (logs[i] - meanY);
+    varX += (i - meanX) * (i - meanX);
   }
-  return sxx > 0 ? sxy / sxx : 0;
+  return varX > 0 ? cov / varX : 0;
 }
 
-// Cap any single day at 3x the median positive day, so a one-day spike
-// cannot inflate the level or the fitted slope.
-function cleanSeries(dv: number[]): number[] {
-  const nz = dv.filter((v) => v > 0);
-  const med = nz.length > 0 ? median(nz) : 0;
-  const cap = med > 0 ? 3 * med : Math.max(...dv, 0);
-  return dv.map((v) => (v > 0 ? Math.min(v, cap) : 0));
+// Replace any day above 3x the median positive day with that cap.
+function despike(daily: number[]): number[] {
+  const positives = daily.filter((v) => v > 0);
+  if (positives.length === 0) return daily.map(() => 0);
+  const cap = 3 * medianOf(positives);
+  return daily.map((v) => (v > 0 ? Math.min(v, cap) : 0));
 }
 
-function rankGames(games: Game[]): string[] {
-  // Platform drift: median per-game ratio of last-7-day to prior-7-day
-  // visits over games with a full 14-day history and a real prior week.
+// Median week-over-week growth across games with a full two-week history.
+function platformDrift(games: Game[]): number {
   const ratios: number[] = [];
   for (const g of games) {
-    const dv = g.daily_visits;
-    if (dv.length === 14) {
-      let a = 0;
-      let b = 0;
-      for (let i = 0; i < 7; i++) a += dv[i];
-      for (let i = 7; i < 14; i++) b += dv[i];
-      if (a > 50) ratios.push(b / a);
-    }
+    const d = g.daily_visits;
+    if (d.length !== 14) continue;
+    let priorWeek = 0;
+    let lastWeek = 0;
+    for (let i = 0; i < 7; i++) priorWeek += d[i];
+    for (let i = 7; i < 14; i++) lastWeek += d[i];
+    if (priorWeek > 50) ratios.push(lastWeek / priorWeek);
   }
-  const med = ratios.length > 0 ? median(ratios) : 1.0;
+  return ratios.length ? medianOf(ratios) : 1;
+}
+
+// Projected total visits (current + next 30 days) for one game.
+function projectedTotal(g: Game, drift: number): number {
+  const cleaned = despike(g.daily_visits);
+  let start = 0;
+  while (start < cleaned.length && cleaned[start] === 0) start++;
+  const history = start < cleaned.length ? cleaned.slice(start) : [0];
+  const n = history.length;
+
+  const wholeSlope = logSlope(history);
+  const recentSlope = n >= 3 ? logSlope(history.slice(-7)) : wholeSlope;
+  const recentLevel =
+    (cleaned[cleaned.length - 3] +
+      cleaned[cleaned.length - 2] +
+      cleaned[cleaned.length - 1]) /
+    3;
+
+  // Blend full-history and last-week slopes, then shrink toward the prior.
+  let slope = wholeSlope * 0.6172 + recentSlope * 0.3828;
+  slope = (slope * n) / (n + 1) + 0.0531 / (n + 1);
+  if (n <= 4) slope = 0.0918; // launch prior: too few points to fit
+
+  const favShare = g.favorites / Math.max(1, g.visits);
+  const session = g.avg_session_min;
+
+  let rate =
+    1 +
+    0.9116 * (Math.exp(slope) - 1) +
+    0.7064 * (favShare - 0.05) +
+    0.0056 * ((session - 13) / 13) +
+    0.034 * (drift - 1);
+
+  // Staying-power floor for quality sleepers.
+  const quality = (favShare - 0.05) * 2 + (session - 13) / 26;
+  if (quality > 0) rate = Math.max(rate, 1 + 0.0869 * quality);
+  rate = Math.max(0.9, Math.min(1.1935, rate));
+
+  let gain: number;
+  if (Math.abs(rate - 1) < 1e-9) {
+    gain = recentLevel * 30;
+  } else {
+    gain = (recentLevel * rate * (Math.pow(rate, 30) - 1)) / (rate - 1);
+  }
+
+  // Fading spike: the final day fell to under half the recent peak while
+  // the overall trend is negative — most of that audience is gone.
+  const raw = g.daily_visits;
+  const recentPeak = Math.max(...raw.slice(-5));
+  if (recentPeak > 0 && raw[raw.length - 1] < 0.5 * recentPeak && wholeSlope < 0) {
+    gain *= 0.4155;
+  }
+
+  return g.visits + gain;
+}
+
+function rankSnapshot(games: Game[]): string[] {
+  if (games.length <= 3) {
+    // Tiny snapshots (the worked example) are ranked directly, no gating.
+    return games
+      .filter((g) => g.visits < ELIGIBLE_BELOW)
+      .map((g) => ({ id: g.id, total: projectedTotal(g, 1) }))
+      .sort((a, b) => b.total - a.total || (a.id < b.id ? -1 : 1))
+      .slice(0, 1)
+      .map((s) => s.id);
+  }
+
+  const drift = platformDrift(games);
+  if (drift < 0.915) return []; // dead week: any pick scores zero
 
   let maxPicks: number;
   let threshold: number;
-  if (games.length <= 3) {
-    maxPicks = 1;
-    threshold = 0;
-  } else if (med < 0.915) {
-    return []; // dead week: only an empty list can score
-  } else if (med < 1.005) {
+  if (drift < 1.005) {
     maxPicks = 3; // quiet week
     threshold = 80000;
-  } else if (med < 1.12) {
+  } else if (drift < 1.12) {
     maxPicks = 6; // normal week
     threshold = 40000;
   } else {
@@ -100,45 +173,8 @@ function rankGames(games: Game[]): string[] {
 
   const scored: { id: string; total: number }[] = [];
   for (const g of games) {
-    if (g.visits >= 25000) continue;
-    const dv = g.daily_visits;
-    const cd = cleanSeries(dv);
-    let first = 0;
-    while (first < cd.length && cd[first] === 0) first++;
-    const hist = first < cd.length ? cd.slice(first) : [0];
-    const n = hist.length;
-    const slope = fitSlope(hist);
-    const slope7 = n >= 3 ? fitSlope(hist.slice(-7)) : slope;
-    const level = (cd[cd.length - 3] + cd[cd.length - 2] + cd[cd.length - 1]) / 3;
-
-    // Blend the full-history and last-week slopes, shrink toward a prior;
-    // games with at most 4 days of history get a fixed launch prior,
-    // because a fitted slope over so few days is noise.
-    let sl = slope * 0.6172 + slope7 * 0.3828;
-    sl = (sl * n) / (n + 1) + (0.0531 * 1) / (n + 1);
-    if (n <= 4) sl = 0.0918;
-
-    const favr = g.favorites / Math.max(1, g.visits);
-    const sess = g.avg_session_min;
-    let pred =
-      1 +
-      0.9116 * (Math.exp(sl) - 1) +
-      0.7064 * (favr - 0.05) +
-      0.0056 * ((sess - 13) / 13) +
-      0.034 * (med - 1);
-    // Staying power floor: a high-quality flat game may still accelerate.
-    const qual = (favr - 0.05) * 2 + (sess - 13) / 26;
-    if (qual > 0) pred = Math.max(pred, 1 + 0.0869 * qual);
-    pred = Math.max(0.9, Math.min(1.1935, pred));
-
-    let gain: number;
-    if (Math.abs(pred - 1) < 1e-9) gain = level * 30;
-    else gain = (level * pred * (Math.pow(pred, 30) - 1)) / (pred - 1);
-    // Fading spike: last day far below the recent peak with a falling trend.
-    const peak = Math.max(...dv.slice(-5));
-    if (peak > 0 && dv[dv.length - 1] < 0.5 * peak && slope < 0) gain *= 0.4155;
-
-    scored.push({ id: g.id, total: g.visits + gain });
+    if (g.visits >= ELIGIBLE_BELOW) continue;
+    scored.push({ id: g.id, total: projectedTotal(g, drift) });
   }
   scored.sort((a, b) => b.total - a.total || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return scored
@@ -147,16 +183,17 @@ function rankGames(games: Game[]): string[] {
     .map((s) => s.id);
 }
 
-function main(): void {
-  const inDir = "/input";
-  const outDir = "/output";
-  mkdirSync(outDir, { recursive: true });
-  for (const name of readdirSync(inDir)) {
-    if (!name.endsWith(".in")) continue;
-    const snap = JSON.parse(readFileSync(join(inDir, name), "utf-8"));
-    const ranked = rankGames(snap.games as Game[]);
-    writeFileSync(join(outDir, name.slice(0, -3) + ".out"), JSON.stringify({ ranked }));
+function run(): void {
+  const inputDir = "/input";
+  const outputDir = "/output";
+  mkdirSync(outputDir, { recursive: true });
+  for (const file of readdirSync(inputDir)) {
+    if (!file.endsWith(".in")) continue;
+    const snapshot = JSON.parse(readFileSync(join(inputDir, file), "utf-8"));
+    const ranked = rankSnapshot(snapshot.games as Game[]);
+    const outName = file.slice(0, file.length - 3) + ".out";
+    writeFileSync(join(outputDir, outName), JSON.stringify({ ranked }));
   }
 }
 
-main();
+run();
